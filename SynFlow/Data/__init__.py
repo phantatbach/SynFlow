@@ -24,6 +24,7 @@ __all__ = [
     "ParseTask",
     "frame_stanza_parse_folder",
     "hanlp_stanza_parse_folder",
+    "hanlp_srl_parse_folder",
     "merge_txt_files_all_subfolders",
     "merge_txt_files_one_subfolder",
     "parsed_file_to_sentences",
@@ -39,6 +40,10 @@ def __getattr__(name: str) -> object:
         from .frame_stanza import frame_stanza_parse_folder
 
         return frame_stanza_parse_folder
+    if name == "hanlp_srl_parse_folder":
+        from .hanlp_srl import hanlp_srl_parse_folder
+
+        return hanlp_srl_parse_folder
     if name == "hanlp_stanza_parse_folder":
         from .hanlp_stanza_srl import hanlp_stanza_parse_folder
 
