@@ -17,13 +17,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from multiprocessing import Queue
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from tqdm import tqdm
+from .parse_resilience import run_resilient_tasks
 
 
 SRL_PIPELINE: Any | None = None
@@ -571,53 +570,19 @@ def run_tasks(
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
 ) -> None:
-    """Parse files in parallel with the requested GPU worker layout."""
-    parsed_sentences = 0
-    skipped_files = 0
-    gpu_queue: Queue[int] = Queue()
-    for gpu_id in worker_gpu_ids:
-        gpu_queue.put(gpu_id)
-
-    with ProcessPoolExecutor(
-        max_workers=len(worker_gpu_ids),
+    """Parse files independently, logging failures and recovering dead workers."""
+    run_resilient_tasks(
+        tasks=tasks,
+        worker_gpu_ids=worker_gpu_ids,
         initializer=init_worker,
-        initargs=(
-            gpu_queue,
-            hanlp_model_name,
-            language,
-            stanza_package,
-            stanza_processors,
+        init_args=(
+            hanlp_model_name, language, stanza_package, stanza_processors,
         ),
-    ) as executor:
-        futures = [
-            executor.submit(
-                parse_file,
-                task,
-                hanlp_batch_size,
-                overwrite,
-            )
-            for task in tasks
-        ]
-        with tqdm(total=len(futures), desc="Files", unit="file") as file_progress:
-            for future in as_completed(futures):
-                result = future.result()
-                parsed_sentences += result.sentence_count
-                skipped_files += int(result.skipped)
-                if result.skipped:
-                    file_progress.set_postfix_str(
-                        f"skipped: {result.input_path.name}"
-                    )
-                else:
-                    file_progress.set_postfix_str(
-                        f"parsed {result.sentence_count}: "
-                        f"{result.input_path.name}"
-                    )
-                file_progress.update(1)
-
-    print(
-        f"Done. Files: {len(tasks)}, skipped: {skipped_files}, "
-        f"sentences parsed: {parsed_sentences}",
-        flush=True,
+        parser=parse_file,
+        parse_args=(hanlp_batch_size, overwrite),
+        overwrite=overwrite,
+        parser_name="hanlp_srl",
+        dependency_progress=False,
     )
 
 

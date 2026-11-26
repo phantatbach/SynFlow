@@ -20,14 +20,14 @@ import argparse
 import heapq
 import json
 import os
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import Queue
 from pathlib import Path
-from queue import Empty
 from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 
 from tqdm import tqdm
+
+from .parse_resilience import run_resilient_tasks
 
 if TYPE_CHECKING:
     import stanza
@@ -582,92 +582,17 @@ def run_tasks(
     processors: str,
     processor_models: Mapping[str, str] | None,
 ) -> None:
-    """Parse files in parallel with the requested GPU worker layout."""
-    parsed_sentences = 0
-    pending_tasks = (
-        tasks
-        if overwrite
-        else [task for task in tasks if not task.output_path.exists()]
-    )
-    skipped_files = len(tasks) - len(pending_tasks)
-
-    if not pending_tasks:
-        with tqdm(
-            total=len(tasks),
-            initial=skipped_files,
-            desc="Files",
-            unit="file",
-        ):
-            pass
-        print(
-            f"Done. Files: {len(tasks)}, skipped: {skipped_files}, "
-            "sentences parsed: 0",
-            flush=True,
-        )
-        return
-
-    gpu_queue: Queue[int] = Queue()
-    progress_queue: Queue[int] = Queue()
-    show_sentence_progress = len(worker_gpu_ids) == 1
-    for gpu_id in worker_gpu_ids:
-        gpu_queue.put(gpu_id)
-
-    with ProcessPoolExecutor(
-        max_workers=len(worker_gpu_ids),
+    """Parse files independently, logging failures and recovering dead workers."""
+    run_resilient_tasks(
+        tasks=tasks,
+        worker_gpu_ids=worker_gpu_ids,
         initializer=init_worker,
-        initargs=(
-            gpu_queue,
-            progress_queue,
-            language,
-            model,
-            processors,
-            processor_models,
-        ),
-    ) as executor:
-        task_groups = balance_tasks_by_size(pending_tasks, len(worker_gpu_ids))
-        futures = [
-            executor.submit(
-                parse_task_group,
-                task_group,
-                batch_size,
-                overwrite,
-                show_sentence_progress,
-            )
-            for task_group in task_groups
-        ]
-        pending_futures = set(futures)
-        with tqdm(
-            total=len(tasks),
-            initial=skipped_files,
-            desc="Files",
-            unit="file",
-        ) as file_progress:
-            while pending_futures:
-                try:
-                    file_progress.update(progress_queue.get(timeout=0.2))
-                except Empty:
-                    pass
-
-                completed_futures = {
-                    future for future in pending_futures if future.done()
-                }
-                for future in completed_futures:
-                    results = future.result()
-                    for result in results:
-                        parsed_sentences += result.sentence_count
-                        skipped_files += int(result.skipped)
-                    pending_futures.remove(future)
-
-            while file_progress.n < len(tasks):
-                try:
-                    file_progress.update(progress_queue.get_nowait())
-                except Empty:
-                    file_progress.update(len(tasks) - file_progress.n)
-
-    print(
-        f"Done. Files: {len(tasks)}, skipped: {skipped_files}, "
-        f"sentences parsed: {parsed_sentences}",
-        flush=True,
+        init_args=(language, model, processors, processor_models),
+        parser=parse_file,
+        parse_args=(batch_size, overwrite, len(worker_gpu_ids) == 1),
+        overwrite=overwrite,
+        parser_name="dependency",
+        dependency_progress=True,
     )
 
 

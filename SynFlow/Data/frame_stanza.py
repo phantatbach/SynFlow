@@ -18,13 +18,12 @@ import json
 import os
 import re
 from collections.abc import Mapping, MutableMapping
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from multiprocessing import Queue
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from tqdm import tqdm
+from .parse_resilience import run_resilient_tasks
 
 
 FRAME_PIPELINE: Any | None = None
@@ -489,6 +488,63 @@ def detect_frames_with_fallback(sentence: str, base_result: Any) -> Any:
     return SMALL_FRAME_PIPELINE.detect_frames(sentence)
 
 
+def detect_frames_batch_with_fallback(sentences: list[str]) -> list[Any]:
+    """Detect frames, then batch only frameless sentences through the fallback."""
+    results = list(detect_frames_bulk(sentences))
+    if len(results) != len(sentences):
+        raise RuntimeError("Frame model returned a different number of results than inputs")
+    if SMALL_FRAME_PIPELINE is None:
+        return results
+
+    missing_indexes = [
+        index for index, result in enumerate(results)
+        if not getattr(result, "frames", [])
+    ]
+    if missing_indexes:
+        fallback_results = SMALL_FRAME_PIPELINE.detect_frames_bulk(
+            [sentences[index] for index in missing_indexes]
+        )
+        if len(fallback_results) != len(missing_indexes):
+            raise RuntimeError("Fallback model returned a different number of results than inputs")
+        for index, result in zip(missing_indexes, fallback_results):
+            results[index] = result
+    return results
+
+
+def cache_batch_lemmas(results: list[Any], batch_size: int) -> None:
+    """Batch unique uncached frame components through Stanza before formatting."""
+    components: dict[str, None] = {}
+    for result in results:
+        sentence = getattr(result, "sentence", "") or ""
+        for frame in getattr(result, "frames", []) or []:
+            trigger = sanitize_tsv_field(trigger_word_from_location(
+                sentence, getattr(frame, "trigger_location", -1)
+            ))
+            if trigger:
+                components[trigger] = None
+            for element in getattr(frame, "frame_elements", []) or []:
+                text = sanitize_tsv_field(getattr(element, "text", "")) or "-"
+                components[text] = None
+
+    pending = [text for text in components if text not in LEMMA_CACHE]
+    if not pending:
+        return
+    if LEMMA_PIPELINE is None:
+        raise RuntimeError("Stanza lemma pipeline was not initialized")
+    for start in range(0, len(pending), batch_size):
+        texts = pending[start : start + batch_size]
+        docs = LEMMA_PIPELINE.bulk_process(texts)
+        if len(docs) != len(texts):
+            raise RuntimeError("Stanza returned a different number of documents than inputs")
+        for text, doc in zip(texts, docs):
+            lemmas = [
+                word.lemma or word.text
+                for sentence in doc.sentences
+                for word in sentence.words
+            ]
+            LEMMA_CACHE[text] = sanitize_tsv_field(" ".join(lemmas)) or "-"
+
+
 def lemmatise_component(component: str) -> str:
     """Lemmatise one frame component by parsing it with Stanza."""
     if not component:
@@ -598,19 +654,10 @@ def parse_file(
         for batch in batched(rows, frame_batch_size):
             sentence_indexes = [sentence_index for sentence_index, _ in batch]
             sentences = [sentence for _, sentence in batch]
-            base_results = detect_frames_bulk(sentences)
-            if len(base_results) != len(sentences):
-                raise RuntimeError(
-                    f"FrameSemanticTransformer returned {len(base_results)} "
-                    f"results for {len(sentences)} inputs"
-                )
+            results = detect_frames_batch_with_fallback(sentences)
+            cache_batch_lemmas(results, batch_size=frame_batch_size)
 
-            for sentence_index, sentence, base_result in zip(
-                sentence_indexes,
-                sentences,
-                base_results,
-            ):
-                result = detect_frames_with_fallback(sentence, base_result)
+            for sentence_index, result in zip(sentence_indexes, results):
                 frames = getattr(result, "frames", []) or []
                 for frame_index, frame in enumerate(frames, start=1):
                     output_file.write(
@@ -653,19 +700,12 @@ def run_tasks(
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
 ) -> None:
-    """Parse files in parallel with the requested GPU worker layout."""
-    parsed_sentences = 0
-    parsed_blocks = 0
-    skipped_files = 0
-    gpu_queue: Queue[int] = Queue()
-    for gpu_id in worker_gpu_ids:
-        gpu_queue.put(gpu_id)
-
-    with ProcessPoolExecutor(
-        max_workers=len(worker_gpu_ids),
+    """Parse files independently, logging failures and recovering dead workers."""
+    run_resilient_tasks(
+        tasks=tasks,
+        worker_gpu_ids=worker_gpu_ids,
         initializer=init_worker,
-        initargs=(
-            gpu_queue,
+        init_args=(
             frame_model_name,
             small_frame_model_name,
             frame_batch_size,
@@ -674,37 +714,11 @@ def run_tasks(
             stanza_package,
             stanza_processors,
         ),
-    ) as executor:
-        futures = [
-            executor.submit(
-                parse_file,
-                task,
-                frame_batch_size,
-                overwrite,
-            )
-            for task in tasks
-        ]
-        with tqdm(total=len(futures), desc="Files", unit="file") as file_progress:
-            for future in as_completed(futures):
-                result = future.result()
-                parsed_sentences += result.sentence_count
-                parsed_blocks += result.block_count
-                skipped_files += int(result.skipped)
-                if result.skipped:
-                    file_progress.set_postfix_str(
-                        f"skipped: {result.input_path.name}"
-                    )
-                else:
-                    file_progress.set_postfix_str(
-                        f"parsed {result.block_count}: "
-                        f"{result.input_path.name}"
-                    )
-                file_progress.update(1)
-
-    print(
-        f"Done. Files: {len(tasks)}, skipped: {skipped_files}, "
-        f"sentences parsed: {parsed_sentences}, frame blocks: {parsed_blocks}",
-        flush=True,
+        parser=parse_file,
+        parse_args=(frame_batch_size, overwrite),
+        overwrite=overwrite,
+        parser_name="frame",
+        dependency_progress=False,
     )
 
 
