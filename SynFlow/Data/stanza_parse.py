@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Sequence
 from tqdm import tqdm
 
 from .parse_resilience import run_resilient_tasks
+from .parse_execution import ExecutionConfig, add_execution_arguments, execution_from_args
 
 if TYPE_CHECKING:
     import stanza
@@ -143,6 +144,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-parse files even when the output file already exists.",
     )
+    add_execution_arguments(parser)
     return parser.parse_args()
 
 
@@ -218,11 +220,11 @@ def make_pipeline(
     processors: str,
     processor_models: Mapping[str, str] | None,
 ) -> stanza.Pipeline:
-    """Load one Stanza pipeline on one CUDA GPU."""
+    """Load one Stanza pipeline on CUDA, or CPU when gpu is -1."""
     import stanza
     from stanza.pipeline.core import DownloadMethod
 
-    device = f"cuda:{gpu}"
+    device = f"cuda:{gpu}" if gpu >= 0 else "cpu"
     resolved_processor_models = resolve_processor_models(processor_models)
     resolved_package = None if resolved_processor_models is not None else model
     resolved_processors: str | dict[str, str] = (
@@ -242,7 +244,7 @@ def make_pipeline(
         package=resolved_package,
         processors=resolved_processors,
         tokenize_no_ssplit=True,
-        use_gpu=True,
+        use_gpu=gpu >= 0,
         device=device,
         download_method=DownloadMethod.REUSE_RESOURCES,
     )
@@ -256,7 +258,7 @@ def init_worker(
     processors: str,
     processor_models: Mapping[str, str] | None,
 ) -> None:
-    """Load one Stanza pipeline on the GPU assigned to this worker."""
+    """Load one Stanza pipeline on the assigned CUDA device or CPU."""
     global PIPELINE, PROGRESS_QUEUE
     PROGRESS_QUEUE = progress_queue
     PIPELINE = make_pipeline(
@@ -312,6 +314,7 @@ def stanza_parse_folder(
     batch_size: int = 128,
     overwrite: bool = False,
     file_patterns: Sequence[str] = DEFAULT_FILE_EXTENSIONS,
+    execution: ExecutionConfig | None = None,
 ) -> Path:
     """Parse raw sentence files inside input-root subfolders."""
     input_root = Path(input_root).resolve()
@@ -330,8 +333,11 @@ def stanza_parse_folder(
             f"No subfolder files matched {extensions} under {input_root}"
         )
 
-    gpu_ids = parse_gpu_ids(gpu)
-    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu)
+    gpu_ids = (
+        [] if execution is not None and execution.mode == "only_CPU"
+        else parse_gpu_ids(gpu)
+    )
+    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu) if gpu_ids else []
 
     print(f"Input root: {input_root}", flush=True)
     print(f"Output root: {output_root}", flush=True)
@@ -343,7 +349,7 @@ def stanza_parse_folder(
         flush=True,
     )
     print(
-        f"GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
+        f"Requested GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
         f"workers per GPU: {workers_per_gpu}; "
         f"total workers: {len(worker_gpu_ids)}; "
         f"batch size: {batch_size}; "
@@ -360,6 +366,7 @@ def stanza_parse_folder(
         model=model,
         processors=processors,
         processor_models=effective_processor_models,
+        execution=execution,
     )
     return output_root
 
@@ -581,6 +588,7 @@ def run_tasks(
     model: str | None,
     processors: str,
     processor_models: Mapping[str, str] | None,
+    execution: ExecutionConfig | None = None,
 ) -> None:
     """Parse files independently, logging failures and recovering dead workers."""
     run_resilient_tasks(
@@ -593,6 +601,7 @@ def run_tasks(
         overwrite=overwrite,
         parser_name="dependency",
         dependency_progress=True,
+        execution=execution,
     )
 
 
@@ -616,9 +625,10 @@ def main() -> None:
         processors=args.processors,
         processor_models=processor_models,
         gpu=args.gpu,
-        workers_per_gpu=args.workers_per_gpu,
+        workers_per_gpu=args.gpu_workers_per_device or args.workers_per_gpu,
         batch_size=args.batch_size,
         overwrite=args.overwrite,
+        execution=execution_from_args(args),
         file_patterns=patterns,
     )
 

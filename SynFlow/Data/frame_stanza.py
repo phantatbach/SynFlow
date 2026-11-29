@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .parse_resilience import run_resilient_tasks
+from .parse_execution import ExecutionConfig, add_execution_arguments, execution_from_args
 
 
 FRAME_PIPELINE: Any | None = None
@@ -167,6 +168,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-parse files even when the output file already exists.",
     )
+    add_execution_arguments(parser)
     return parser.parse_args()
 
 
@@ -307,28 +309,28 @@ def init_worker(
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
 ) -> None:
-    """Load frame and Stanza pipelines on the GPU assigned to this worker."""
+    """Load frame and Stanza pipelines on the assigned CUDA device or CPU."""
     global FRAME_PIPELINE, SMALL_FRAME_PIPELINE, LEMMA_PIPELINE, LEMMA_CACHE
     gpu = gpu_queue.get()
-    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu) if gpu >= 0 else ""
 
     FRAME_PIPELINE = build_frame_pipeline(
         frame_model_name,
         frame_batch_size=frame_batch_size,
-        use_gpu=True,
+        use_gpu=gpu >= 0,
     )
     SMALL_FRAME_PIPELINE = None
     if use_small_fallback:
         SMALL_FRAME_PIPELINE = build_frame_pipeline(
             small_frame_model_name,
             frame_batch_size=frame_batch_size,
-            use_gpu=True,
+            use_gpu=gpu >= 0,
         )
     LEMMA_PIPELINE = build_stanza_lemma_pipeline(
         language=language,
         stanza_package=stanza_package,
         stanza_processors=stanza_processors,
-        use_gpu=True,
+        use_gpu=gpu >= 0,
     )
     LEMMA_CACHE = {}
 
@@ -373,6 +375,7 @@ def frame_stanza_parse_folder(
     workers_per_gpu: int = 1,
     overwrite: bool = False,
     file_patterns: Sequence[str] = DEFAULT_FILE_EXTENSIONS,
+    execution: ExecutionConfig | None = None,
 ) -> Path:
     """Parse raw sentence files inside input-root subfolders."""
     input_root = Path(input_root).resolve()
@@ -396,8 +399,11 @@ def frame_stanza_parse_folder(
             f"No subfolder files matched {extensions} under {input_root}"
         )
 
-    gpu_ids = parse_gpu_ids(gpu)
-    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu)
+    gpu_ids = (
+        [] if execution is not None and execution.mode == "only_CPU"
+        else parse_gpu_ids(gpu)
+    )
+    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu) if gpu_ids else []
 
     print(f"Input root: {input_root}", flush=True)
     print(f"Output root: {output_root}", flush=True)
@@ -412,7 +418,7 @@ def frame_stanza_parse_folder(
         flush=True,
     )
     print(
-        f"GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
+        f"Requested GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
         f"workers per GPU: {workers_per_gpu}; "
         f"total workers: {len(worker_gpu_ids)}; "
         f"frame batch size: {frame_batch_size}; "
@@ -431,6 +437,7 @@ def frame_stanza_parse_folder(
         language=language,
         stanza_package=stanza_package,
         stanza_processors=stanza_processors,
+        execution=execution,
     )
     return output_root
 
@@ -699,6 +706,7 @@ def run_tasks(
     language: str,
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
+    execution: ExecutionConfig | None = None,
 ) -> None:
     """Parse files independently, logging failures and recovering dead workers."""
     run_resilient_tasks(
@@ -719,6 +727,8 @@ def run_tasks(
         overwrite=overwrite,
         parser_name="frame",
         dependency_progress=False,
+        execution=execution,
+        init_batch_index=2,
     )
 
 
@@ -751,8 +761,9 @@ def main() -> None:
         stanza_package=stanza_package,
         stanza_processors=args.stanza_processors,
         gpu=args.gpu,
-        workers_per_gpu=args.workers_per_gpu,
+        workers_per_gpu=args.gpu_workers_per_device or args.workers_per_gpu,
         overwrite=args.overwrite,
+        execution=execution_from_args(args),
         file_patterns=patterns,
     )
 

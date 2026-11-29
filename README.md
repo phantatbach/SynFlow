@@ -62,6 +62,37 @@ installation step is needed beyond installing `requirements.txt`.
 
 Python 3.10 or newer is recommended.
 
+### Server setup after manual upload
+
+Activate your chosen Python environment, upload SynFlow, and install its packages:
+
+```bash
+cd /path/to/SynFlow
+bash scripts/requirement/setup_server.sh
+```
+
+See [`scripts/README.md`](scripts/README.md) for active-environment installation and
+manifest jobs. The installer only installs packages: no virtualenv creation, model
+downloads or parser execution. Compatible installed packages are retained and the
+existing PyTorch/CUDA stack is protected from automatic replacement.
+
+Use [`create_parse_manifest.py`](scripts/parsing/create_parse_manifest.py)
+to freeze assignments before uploading input to separate servers. Multiserver
+runners use fixed assignments when a manifest is provided; without one, the same runners scan local folders.
+
+### Parsing: single server or fixed manifest
+
+Use `scripts/parsing/input_data_frame.py`, `scripts/parsing/input_data_hanlp.py`, or
+`scripts/parsing/input_data_stanza.py` for per-parser configuration dictionaries and CLI
+overrides. The shared `SynFlow/Data/parse_cli.py` also accepts `--parser frame`, `hanlp`,
+or `stanza` (alias `dependency`). Without a manifest, it scans input/output directly. With
+`--manifest` and `--server`, it uses only that server's frozen assignments.
+Existing outputs are excluded when creating a manifest and checked again locally
+before dispatch. GPU workers take larger files; CPU workers take smaller files.
+All three execution modes share this scheduler, and CPU fallback for GPU failures
+is enabled by default (`--no-fallback-to-cpu` disables it). See the parsing section
+of [`scripts/README.md`](scripts/README.md) for details and examples.
+
 ## Requirements
 
 The dependency list is maintained in `requirements.txt`. It includes:

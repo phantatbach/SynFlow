@@ -59,9 +59,21 @@ class HanLPSRLTests(unittest.TestCase):
             (('word', 'PRED', 0, 2), ['word'], ['word']),
             (('word', 'PRED', 0, 1), ['word'], []),
             (('word', 'PRED', 0, 1), ['word'], [None]),
+            (('word', 'PRED', 0, 1), ['word'], ['']),
         ]:
             with self.subTest(span=span, lemmas=lemmas), self.assertRaises(ValueError):
                 parser.format_frame_block('sentence', 1, [span], tokens, lemmas)
+
+    def test_empty_token_pairs_keep_span_offsets(self) -> None:
+        """Ignore empty pairs after slicing, preserving later component offsets."""
+        tokens = ['saw', '', '"', 'rings', '"', '', 'today']
+        lemmas = ['see', '', '"', 'ring', '"', '', 'today']
+        frame = [('saw', 'PRED', 0, 1), ('" rings "', 'ARG1', 1, 6),
+                 ('today', 'ARGM-TMP', 6, 7)]
+        block = parser.format_frame_block('sentence', 1, frame, tokens, lemmas)
+        self.assertIn('saw\tsee\t-\t1\t0\tPRED', block)
+        self.assertIn('" rings "\t" ring "\t-\t2\t1\tARG1', block)
+        self.assertIn('today\ttoday\t-\t3\t1\tARGM-TMP', block)
 
     def test_stanza_not_initialized(self) -> None:
         """Worker startup only builds HanLP."""
@@ -72,6 +84,29 @@ class HanLPSRLTests(unittest.TestCase):
                 patch.object(hanlp_stanza_srl, 'build_stanza_lemma_pipeline') as stanza:
             parser.init_worker(queue, 'fake')
             stanza.assert_not_called()
+
+    def test_error_contains_sentence_and_raw_annotations(self) -> None:
+        """A bad lemma logs the exact source line and preserves existing output."""
+        document = FakeHanLP()(['They saw a saw'], tasks=['tok', 'lem', 'srl'])
+        document['lem'][0][1] = None
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'input.txt'
+            source.write_text('\nThey saw a saw\n')
+            target = root / 'output.txt'
+            target.write_text('previous output')
+            with patch.object(parser, 'SRL_PIPELINE', return_value=document), \
+                    patch.object(parser, 'TOKEN_TASK', 'tok'):
+                with self.assertRaises(ValueError) as caught:
+                    parser.parse_file(parser.ParseTask(source, target), 32, True)
+            message = str(caught.exception)
+            self.assertIn('"line_number": 2', message)
+            self.assertIn('"sentence": "They saw a saw"', message)
+            self.assertIn('"lemmas": ["they", null, "a", "saw"]', message)
+            self.assertIn('"tokens":', message)
+            self.assertIn('"srl_frames":', message)
+            self.assertEqual(target.read_text(), 'previous output')
+            self.assertFalse(target.with_name('.output.txt.tmp').exists())
 
 
 if __name__ == '__main__':

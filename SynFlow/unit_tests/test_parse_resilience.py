@@ -10,6 +10,7 @@ from pathlib import Path
 from queue import Queue
 from unittest.mock import patch
 
+from SynFlow.Data.parse_execution import ExecutionConfig
 from SynFlow.Data.parse_resilience import run_resilient_tasks
 from SynFlow.Data.stanza_parse import ParseResult, ParseTask
 
@@ -42,6 +43,12 @@ def parse_fake(task: ParseTask, overwrite: bool) -> ParseResult:
 class ResilienceTests(unittest.TestCase):
     """Verify continuation, bounded retry, logs, and parser integration."""
 
+    def setUp(self) -> None:
+        """Simulate two GPU slots without requiring access to real CUDA hardware."""
+        self.cuda = patch('SynFlow.Data.parse_execution.cuda_device_count', return_value=2)
+        self.cuda.start()
+        self.addCleanup(self.cuda.stop)
+
     def test_continue_after_oom_and_worker_death(self) -> None:
         """Unrelated files survive both recoverable errors and process death."""
         with tempfile.TemporaryDirectory() as directory:
@@ -53,7 +60,7 @@ class ResilienceTests(unittest.TestCase):
                 tasks.append(ParseTask(source, root / f'{index}.out'))
             tasks[1].output_path.write_text('old valid output')
             run_resilient_tasks(tasks, [0, 1], initialize, (False,), parse_fake,
-                                (True,), True, 'test')
+                                (True,), True, 'test', execution=ExecutionConfig(fallback_to_cpu=False))
             for index in [0, 3, 4]:
                 self.assertEqual(tasks[index].output_path.read_text(), 'partial')
             self.assertEqual(tasks[1].output_path.read_text(), 'old valid output')
@@ -74,7 +81,7 @@ class ResilienceTests(unittest.TestCase):
             task = ParseTask(source, root / 'output.txt')
             with self.assertRaisesRegex(RuntimeError, 'remain unprocessed'):
                 run_resilient_tasks([task], [0], initialize, (True,), parse_fake,
-                                    (False,), False, 'test')
+                                    (False,), False, 'test', execution=ExecutionConfig(fallback_to_cpu=False))
             self.assertFalse(task.output_path.exists())
 
     def test_completed_outputs_do_not_load_models(self) -> None:
@@ -84,7 +91,7 @@ class ResilienceTests(unittest.TestCase):
             output = root / 'output.txt'
             output.write_text('done')
             run_resilient_tasks([ParseTask(root / 'missing.txt', output)], [0],
-                                initialize, (True,), parse_fake, (False,), False, 'test')
+                                initialize, (True,), parse_fake, (False,), False, 'test', execution=ExecutionConfig(fallback_to_cpu=False))
             self.assertEqual(output.read_text(), 'done')
 
     def test_all_parser_entrypoints_use_supervisor(self) -> None:

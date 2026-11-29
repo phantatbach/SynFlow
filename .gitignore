@@ -2,3 +2,6 @@ case_studies/
 **/__pycache__/
 **/*.pyc
 SynFlow/__pycache__/
+
+.venv/
+activate_synflow.sh

@@ -3,14 +3,14 @@ import sys
 
 import pandas as pd
 
-repo_root = "/home/volt/bach/SynFlow"
+repo_root = "/path/to/SynFlow"
 if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
 from SynFlow.Embedding import train_w2v_folder
 
-training_input_root = Path("/home/volt/bach/Corpora/deu_news_1995-2025_token")
-training_output_root = Path("/home/volt/bach/Corpora/deu_news_1995-2025_token_w2v")
+training_input_root = Path("/path/to/input")
+training_output_root = Path("/path/to/output")
 
 w2v_training_results = train_w2v_folder(
     input_root=training_input_root,

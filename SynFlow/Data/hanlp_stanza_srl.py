@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from .parse_resilience import run_resilient_tasks
+from .parse_execution import ExecutionConfig, add_execution_arguments, execution_from_args
 
 
 SRL_PIPELINE: Any | None = None
@@ -153,6 +154,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-parse files even when the output file already exists.",
     )
+    add_execution_arguments(parser)
     return parser.parse_args()
 
 
@@ -228,7 +230,7 @@ def build_hanlp_srl_pipeline(model_name: str, gpu: int) -> Any:
     """Load one HanLP SRL pipeline on one CUDA GPU."""
     import hanlp
 
-    device = f"cuda:{gpu}"
+    device = f"cuda:{gpu}" if gpu >= 0 else "cpu"
     print(f"Loading HanLP SRL on {device} with model={model_name!r}", flush=True)
     return hanlp.load(model_name, devices=gpu)
 
@@ -239,11 +241,11 @@ def build_stanza_lemma_pipeline(
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
 ) -> Any:
-    """Load one Stanza lemmatisation pipeline on one CUDA GPU."""
+    """Load one Stanza lemma pipeline on CUDA, or CPU when gpu is -1."""
     import stanza
     from stanza.pipeline.core import DownloadMethod
 
-    device = f"cuda:{gpu}"
+    device = f"cuda:{gpu}" if gpu >= 0 else "cpu"
     resolved_package: str | dict[str, str] = (
         dict(stanza_package)
         if isinstance(stanza_package, Mapping)
@@ -261,7 +263,7 @@ def build_stanza_lemma_pipeline(
         package=resolved_package,
         processors=stanza_processors,
         tokenize_no_ssplit=True,
-        use_gpu=True,
+        use_gpu=gpu >= 0,
         device=device,
         download_method=DownloadMethod.REUSE_RESOURCES,
     )
@@ -274,7 +276,7 @@ def init_worker(
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
 ) -> None:
-    """Load HanLP and Stanza pipelines on the GPU assigned to this worker."""
+    """Load HanLP and Stanza on the assigned CUDA device or CPU."""
     global SRL_PIPELINE, LEMMA_PIPELINE
     gpu = gpu_queue.get()
     SRL_PIPELINE = build_hanlp_srl_pipeline(hanlp_model_name, gpu)
@@ -324,6 +326,7 @@ def hanlp_stanza_parse_folder(
     hanlp_batch_size: int = DEFAULT_HANLP_BATCH_SIZE,
     overwrite: bool = False,
     file_patterns: Sequence[str] = DEFAULT_FILE_EXTENSIONS,
+    execution: ExecutionConfig | None = None,
 ) -> Path:
     """Parse raw sentence files inside input-root subfolders."""
     input_root = Path(input_root).resolve()
@@ -344,8 +347,11 @@ def hanlp_stanza_parse_folder(
             f"No subfolder files matched {extensions} under {input_root}"
         )
 
-    gpu_ids = parse_gpu_ids(gpu)
-    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu)
+    gpu_ids = (
+        [] if execution is not None and execution.mode == "only_CPU"
+        else parse_gpu_ids(gpu)
+    )
+    worker_gpu_ids = build_worker_gpu_ids(gpu_ids, workers_per_gpu) if gpu_ids else []
 
     print(f"Input root: {input_root}", flush=True)
     print(f"Output root: {output_root}", flush=True)
@@ -358,7 +364,7 @@ def hanlp_stanza_parse_folder(
         flush=True,
     )
     print(
-        f"GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
+        f"Requested GPUs: {', '.join(f'cuda:{gpu_id}' for gpu_id in gpu_ids)}; "
         f"workers per GPU: {workers_per_gpu}; "
         f"total workers: {len(worker_gpu_ids)}; "
         f"HanLP batch size: {hanlp_batch_size}; "
@@ -375,6 +381,7 @@ def hanlp_stanza_parse_folder(
         language=language,
         stanza_package=stanza_package,
         stanza_processors=stanza_processors,
+        execution=execution,
     )
     return output_root
 
@@ -569,6 +576,7 @@ def run_tasks(
     language: str,
     stanza_package: str | Mapping[str, str],
     stanza_processors: str,
+    execution: ExecutionConfig | None = None,
 ) -> None:
     """Parse files independently, logging failures and recovering dead workers."""
     run_resilient_tasks(
@@ -583,6 +591,7 @@ def run_tasks(
         overwrite=overwrite,
         parser_name="hanlp_srl",
         dependency_progress=False,
+        execution=execution,
     )
 
 
@@ -613,9 +622,10 @@ def main() -> None:
         stanza_package=stanza_package,
         stanza_processors=args.stanza_processors,
         gpu=args.gpu,
-        workers_per_gpu=args.workers_per_gpu,
+        workers_per_gpu=args.gpu_workers_per_device or args.workers_per_gpu,
         hanlp_batch_size=args.hanlp_batch_size,
         overwrite=args.overwrite,
+        execution=execution_from_args(args),
         file_patterns=patterns,
     )
 

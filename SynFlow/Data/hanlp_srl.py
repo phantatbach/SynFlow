@@ -7,6 +7,7 @@ Stanza pipeline is used. Output retains SynFlow's seven-column SRL format.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,6 +25,7 @@ from .hanlp_stanza_srl import (
     sentence_id_base,
 )
 from .parse_resilience import run_resilient_tasks
+from .parse_execution import ExecutionConfig
 
 SRL_PIPELINE: Any | None = None
 TOKEN_TASK: str = ""
@@ -69,9 +71,15 @@ def format_frame_block(
     lines = [f"<s id={sentence_id}_{predicate_index}>"]
     for component_id, span in enumerate(ordered, 1):
         text, relation, start, end = span
-        if not all(isinstance(lemma, str) and lemma for lemma in lemmas[start:end]):
-            raise ValueError("Missing or invalid HanLP lemma in SRL span")
-        lemma = clean_field(" ".join(lemmas[start:end]))
+        component_lemmas: list[str] = []
+        for token, token_lemma in zip(tokens[start:end], lemmas[start:end]):
+            # HanLP can emit zero-width tokens. Keep offsets intact until slicing.
+            if token == "" and token_lemma == "":
+                continue
+            if not isinstance(token_lemma, str) or not token_lemma:
+                raise ValueError("Missing or invalid HanLP lemma in SRL span")
+            component_lemmas.append(token_lemma)
+        lemma = clean_field(" ".join(component_lemmas))
         head = 0 if relation == "PRED" else predicates[0]
         lines.append(
             f"{clean_field(str(text))}\t{lemma}\t-\t{component_id}\t{head}\t{relation}\t-"
@@ -101,20 +109,34 @@ def parse_file(task: ParseTask, hanlp_batch_size: int, overwrite: bool) -> Parse
                 for key in [TOKEN_TASK, "lem", "srl"]:
                     if key not in document or len(document[key]) != len(batch):
                         raise ValueError(f"Missing or misaligned HanLP batch output: {key}")
-                for (line_number, _), tokens, lemmas, frames in zip(
+                for (line_number, sentence), tokens, lemmas, frames in zip(
                     batch, document[TOKEN_TASK], document["lem"], document["srl"]
                 ):
-                    if len(tokens) != len(lemmas):
-                        raise ValueError("HanLP token and lemma counts differ")
-                    predicate_index = 0
-                    for frame in frames:
-                        block = format_frame_block(
-                            sentence_id_base(task.input_path, line_number),
-                            predicate_index + 1, frame, tokens, lemmas,
-                        )
-                        if block is not None:
-                            predicate_index += 1
-                            output.write(block + "\n")
+                    try:
+                        if len(tokens) != len(lemmas):
+                            raise ValueError("HanLP token and lemma counts differ")
+                        predicate_index = 0
+                        for frame in frames:
+                            block = format_frame_block(
+                                sentence_id_base(task.input_path, line_number),
+                                predicate_index + 1, frame, tokens, lemmas,
+                            )
+                            if block is not None:
+                                predicate_index += 1
+                                output.write(block + "\n")
+                    except (ValueError, TypeError, IndexError) as error:
+                        context = {
+                            "input": str(task.input_path),
+                            "line_number": int(line_number),
+                            "sentence": sentence,
+                            "tokens": tokens,
+                            "lemmas": lemmas,
+                            "srl_frames": frames,
+                        }
+                        raise ValueError(
+                            f"{error}\nHanLP sentence context: "
+                            + json.dumps(context, ensure_ascii=False, default=repr)
+                        ) from error
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, task.output_path)
@@ -131,6 +153,7 @@ def run_tasks(
     worker_gpu_ids: list[int],
     overwrite: bool,
     hanlp_model_name: str,
+    execution: ExecutionConfig | None = None,
 ) -> None:
     """Run HanLP-only workers with file error logging and bounded crash retries."""
     if hanlp_batch_size < 1 or not hanlp_model_name.strip():
@@ -140,6 +163,7 @@ def run_tasks(
         init_args=(hanlp_model_name,), parser=parse_file,
         parse_args=(hanlp_batch_size, overwrite), overwrite=overwrite,
         parser_name="hanlp_srl",
+        execution=execution,
     )
 
 
@@ -153,6 +177,7 @@ def hanlp_srl_parse_folder(
     hanlp_batch_size: int = 32,
     overwrite: bool = False,
     file_patterns: Sequence[str] = DEFAULT_FILE_EXTENSIONS,
+    execution: ExecutionConfig | None = None,
 ) -> Path:
     """Parse a corpus with HanLP SRL and HanLP sentence-context lemmas."""
     input_root, output_root = Path(input_root).resolve(), Path(output_root).resolve()
@@ -163,7 +188,9 @@ def hanlp_srl_parse_folder(
         raise FileNotFoundError(f"No matching input files in subfolders under {input_root}")
     run_tasks(
         tasks, hanlp_batch_size,
-        build_worker_gpu_ids(parse_gpu_ids(gpu), workers_per_gpu),
+        ([] if execution is not None and execution.mode == "only_CPU"
+         else build_worker_gpu_ids(parse_gpu_ids(gpu), workers_per_gpu)),
         overwrite, hanlp_model_name,
+        execution=execution,
     )
     return output_root
